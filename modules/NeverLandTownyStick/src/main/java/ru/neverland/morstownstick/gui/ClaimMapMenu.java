@@ -47,11 +47,38 @@ public final class ClaimMapMenu implements Listener {
     public ClaimMapMenu(JavaPlugin plugin,TownyFacade towny,ClaimService claims){this.plugin=plugin;this.towny=towny;this.claims=claims;}
 
     private Town access(Player player){
-        if(!player.hasPermission("morstownstick.claim"))throw new IllegalStateException("У вас нет права присоединять участки");
-        Town town=towny.town(player);
-        if(!claims.canClaim(player,town))throw new IllegalStateException("Карта доступна мэру и заместителю, которому мэр выдал право расширять город в Совете");
-        if(!towny.isOwnedBy(towny.cell(player.getLocation().getBlock()),town))throw new IllegalStateException("Для присоединения земли находиться нужно на территории своего города");
+        return claims.requireMapAccess(player);
+    }
+
+    private Town uiAccess(Player player, UUID expectedTown, UUID expectedWorld) {
+        Town town = access(player);
+        if (!town.getUUID().equals(expectedTown) || !player.getWorld().getUID().equals(expectedWorld))
+            throw new IllegalStateException("Город или мир изменился. Обновите карту.");
+        if (!plugin.getConfig().getBoolean("claim.enabled", true))
+            throw new IllegalStateException("Захват участков временно отключён");
+        if (!towny.isClaimableWorld(towny.cell(player.getLocation().getBlock())))
+            throw new IllegalStateException("В этом мире захват участков запрещён");
+        if (!town.hasUnlimitedClaims() && town.availableTownBlocks() <= 0 && claims.openPlan(player).isEmpty())
+            throw new IllegalStateException("Город достиг лимита участков");
         return town;
+    }
+
+    public String uiReason(Player player, UUID town, UUID world) {
+        try (var guard = SuiteState.guard()) {
+            uiAccess(player, town, world);
+            return "";
+        } catch (IllegalStateException denial) {
+            return denial.getMessage();
+        }
+    }
+
+    public void openFromUi(Player player, UUID town, UUID world, int x, int z) {
+        try (var guard = SuiteState.guard()) {
+            Town current = uiAccess(player, town, world);
+            focus(player, current, new CellKey(player.getWorld().getName(), x, z));
+        } catch (IllegalStateException denial) {
+            throw new IllegalArgumentException(denial.getMessage());
+        }
     }
     private View view(Player player,Town town,String title){
         var v=new View(player.getUniqueId(),town.getUUID(),player.getWorld().getName());
@@ -70,13 +97,15 @@ public final class ClaimMapMenu implements Listener {
     }}
     /** Focuses a free plot; only a plot touching the city can be selected before the path is built. */
     public void open(Player player,CellKey selected){try(var guard=SuiteState.guard()){
-        Town town=access(player);
+        focus(player,access(player),selected);
+    }}
+    private void focus(Player player,Town town,CellKey selected){
         if(!selected.sameWorld(player.getWorld()))throw new IllegalStateException("Откройте карту в мире выбранного участка");
         if(!towny.isClaimableWorld(selected)||!towny.isWilderness(selected))throw new IllegalStateException("Этот участок уже занят или недоступен");
         Set<CellKey> initial=BfsPlanner.plan(Set.of(selected),towny.ownedCells(town)).unreachable().isEmpty()?Set.of(selected):Set.of();
         if(initial.isEmpty())player.sendMessage("§eДля дальнего участка сначала выберите цепочку свободных участков от границы города");
         render(player,town,selected.x(),selected.z(),initial);
-    }}
+    }
     private void render(Player player,Town town,int centerX,int centerZ,Set<CellKey> selected){
         String world=player.getWorld().getName();var owned=towny.ownedCells(town);
         var v=view(player,town,"Город • карта участков");
@@ -152,7 +181,7 @@ public final class ClaimMapMenu implements Listener {
         case REVIEW->"Нужна сверка администратора";case CANCELLED->"Отменён";case RECONCILED->"Сверка завершена";
     };}
     private void approve(Player player,UUID id,int revision){
-        try{result(player,claims.approve(player,id,revision));}
+        try{result(player,claims.approveFromMap(player,id,revision));}
         catch(Exception error){throw new IllegalStateException(error.getMessage(),error);}
     }
     private void confirm(Player player,UUID id,int revision){
@@ -166,7 +195,7 @@ public final class ClaimMapMenu implements Listener {
     }
     private void execute(Player player,UUID id,int revision){
         access(player);
-        try{result(player,claims.execute(player,id,revision));}
+        try{result(player,claims.executeFromMap(player,id,revision));}
         catch(Exception error){throw new IllegalStateException(error.getMessage(),error);}
     }
     @EventHandler public void click(InventoryClickEvent event){try(var guard=SuiteState.guard()){

@@ -9,6 +9,10 @@ public final class ExpansionPlanSmoke {
         var d=draft();denied(()->d.approve(d.author(),1,1001));denied(()->d.approve(d.mayor(),2,1001));denied(()->d.intent(d.mayor(),1,1001));
         var a=d.approve(d.mayor(),1,1001);check(a.status()==ExpansionPlan.Status.APPROVED&&a.open(),"approval does not execute");denied(()->a.approve(d.mayor(),1,1002));
         var i=a.intent(d.mayor(),1,1002);denied(()->i.intent(d.mayor(),1,1003));denied(()->i.cancel(1003));
+        var paused=i.stopBeforePayment("outside town",1003);
+        check(paused.status()==ExpansionPlan.Status.APPROVED&&paused.approvedBy().equals(a.approvedBy()),"leaving town before payment preserves approval");
+        check(paused.intent(d.mayor(),1,1004).status()==ExpansionPlan.Status.INTENT,"returning to town permits a fresh confirmation");
+        denied(()->a.stopBeforePayment("outside town",1003));
         var partial=i.result(List.of(d.cells().get(0)),"one owned",1003);check(partial.status()==ExpansionPlan.Status.REVIEW&&partial.open(),"partial ownership requires review");denied(()->partial.intent(d.mayor(),1,1004));
         var resolved=partial.reconcile(partial.observedOwned(),"checked payment",1004);check(resolved.status()==ExpansionPlan.Status.RECONCILED&&!resolved.open(),"resolution closes without replay");
         var done=i.result(d.cells(),"observed",1003);check(done.status()==ExpansionPlan.Status.OBSERVED&&!done.open(),"all ownership observed separately from payment");denied(()->done.intent(d.mayor(),1,1004));check(a.cancel(1003).status()==ExpansionPlan.Status.CANCELLED,"unlaunched approval cancellation safe");

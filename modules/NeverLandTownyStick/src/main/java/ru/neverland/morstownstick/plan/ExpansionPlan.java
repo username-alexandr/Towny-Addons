@@ -34,6 +34,10 @@ public record ExpansionPlan(UUID id, UUID town, UUID author, UUID mayor, int rev
         if(status!=Status.INTENT)throw new IllegalStateException("Запуск не подтверждён");
         return change(owned.size()==cells.size()?Status.OBSERVED:Status.REVIEW,approvedBy,owned,reason,now);
     }
+    public ExpansionPlan stopBeforePayment(String reason,long now){
+        if(status!=Status.INTENT)throw new IllegalStateException("Запуск не подтверждён");
+        return change(Status.APPROVED,approvedBy,List.of(),reason,now);
+    }
     public ExpansionPlan cancel(long now){if(status!=Status.DRAFT&&status!=Status.APPROVED)throw new IllegalStateException("Запущенный план отменять нельзя: нужна сверка администратора");return change(Status.CANCELLED,approvedBy,List.of(),"План отменён до запуска. Списание не запрашивалось",now);}
     public ExpansionPlan reconcile(List<CellKey> owned,String reason,long now){if(status!=Status.INTENT&&status!=Status.REVIEW)throw new IllegalStateException("План не ожидает сверки");return change(Status.RECONCILED,approvedBy,owned,reason,now);}
     private ExpansionPlan change(Status next,UUID approval,List<CellKey> owned,String reason,long now){return new ExpansionPlan(id,town,author,mayor,revision,created,Math.max(updated,now),cells,estimate,economy,townSize,next,approval,owned,reason);}

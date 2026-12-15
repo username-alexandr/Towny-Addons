@@ -1,6 +1,8 @@
 package ru.neverland.morstownstick;
 
+import java.util.UUID;
 import org.bukkit.command.PluginCommand;
+import org.bukkit.entity.Player;
 import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
 import ru.neverland.morstownstick.command.AdminCommand;
@@ -85,6 +87,14 @@ public final class MORSTownStick extends JavaPlugin {
     } }
 
     public ClaimService claims(){return claims;}
+
+    public String uiClaimMapReason(Player player, UUID town, UUID world) {
+        return claimMap.uiReason(player, town, world);
+    }
+
+    public void uiOpenClaimMap(Player player, UUID town, UUID world, int x, int z) {
+        claimMap.openFromUi(player, town, world, x, z);
+    }
 
     @Override
     public void onDisable() { try {try (var suiteGuard3 = ru.neverland.core.SuiteState.guard()) {

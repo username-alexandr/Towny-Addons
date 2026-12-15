@@ -2,7 +2,7 @@ name: Publish release
 
 on:
   push:
-    branches: [release/v0.52.16]
+    branches: [release/v0.52.17]
   workflow_dispatch:
 
 permissions:

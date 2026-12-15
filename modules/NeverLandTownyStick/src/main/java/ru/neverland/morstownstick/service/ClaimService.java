@@ -43,6 +43,23 @@ public final class ClaimService {
         if(plugin.getConfig().getBoolean("claim.respect-towny-claim-permissions",true)&&(!player.hasPermission("towny.command.town.claim.town")||(count>1&&!player.hasPermission("towny.command.town.claim.town.multiple"))))throw new IllegalStateException("Towny не разрешает вам присоединять такое количество участков");
         return town;
     }
+    private static final class OutsideTownException extends IllegalStateException {
+        OutsideTownException() {
+            super("Вы вне территории своего города");
+        }
+    }
+    private void requireMapTerritory(Player player, Town town) {
+        if (!towny.isOwnedBy(towny.cell(player.getLocation().getBlock()), town))
+            throw new OutsideTownException();
+    }
+    public Town requireMapAccess(Player player) {
+        if (SuiteState.frozen("NeverLandTownyStick"))
+            throw new IllegalStateException("Захват участков временно отключён");
+        Town town = towny.town(player);
+        if (town == null) throw new IllegalStateException("Сначала вступите в город");
+        requireMapTerritory(player, town);
+        return permitted(player, true, 1);
+    }
     private record Quote(List<CellKey> cells,double amount,boolean economy,int townSize,UUID mayor){}
     private Quote quote(Player player,Town town,Collection<CellKey> chosen,Verdict allowedBiomes)throws Exception{
         int maximum=Math.max(1,Math.min(64,plugin.getConfig().getInt("plans.max-chunks",64)));
@@ -57,10 +74,12 @@ public final class ClaimService {
         if(!Double.isFinite(amount)||amount<0)throw new IllegalStateException("Towny вернул некорректную стоимость земли");
         return new Quote(order.ordered(),amount,economy,town.getNumTownBlocks(),town.getMayor().getUUID());
     }
-    private void recheck(Player player,ExpansionPlan plan,Verdict allowedBiomes)throws Exception{
+    private Town recheck(Player player,ExpansionPlan plan,Verdict allowedBiomes,boolean fromMap)throws Exception{
         Town town=permitted(player,true,plan.cells().size());if(!town.getUUID().equals(plan.town()))throw new IllegalStateException("План принадлежит другому городу");
+        if(fromMap)requireMapTerritory(player,town);
         var now=quote(player,town,plan.cells(),allowedBiomes);if(!now.mayor().equals(plan.mayor())||Double.compare(now.amount(),plan.estimate())!=0||now.economy()!=plan.economy()||now.townSize()!=plan.townSize()||!now.cells().equals(plan.cells()))throw new IllegalStateException("Мэр, границы или цена изменились. Обновите план и согласуйте новую версию");
         if(!adapter.canAfford(town,plan.cells().size()))throw new IllegalStateException("В казне недостаточно денег для всего плана");
+        return town;
     }
     private ExpansionPlan find(UUID id){var plan=repository.state().plans().get(id);if(plan==null)throw new IllegalStateException("План не найден");return plan;}
     private ExpansionPlan own(Player player,UUID id){var plan=find(id);Town town=towny.town(player);if(town==null||!town.getUUID().equals(plan.town()))throw new IllegalStateException("План принадлежит другому городу");return plan;}
@@ -96,7 +115,7 @@ public final class ClaimService {
     /** The map uses its own selection; never mixes it with selections left by the stick. */
     public CompletionStage<ExpansionPlan> createFromMap(Player player,Collection<CellKey> cells)throws Exception{try(var guard=SuiteState.guard()){
         Town town=permitted(player,true,cells.size());
-        if(!towny.isOwnedBy(towny.cell(player.getLocation().getBlock()),town))throw new IllegalStateException("Откройте карту, находясь на территории своего города");
+        requireMapTerritory(player,town);
         return createSelected(player,List.copyOf(cells),true);
     }}
     private CompletionStage<ExpansionPlan> createSelected(Player player,Collection<CellKey> selected,boolean mayor)throws Exception{
@@ -106,7 +125,7 @@ public final class ClaimService {
         return withBiomes(player,cells,allowed->{
             writable();Town current=permitted(player,mayor,cells.size());
             if(!current.getUUID().equals(town.getUUID()))throw new IllegalStateException("Город изменился во время проверки");
-            if(mayor&&!towny.isOwnedBy(towny.cell(player.getLocation().getBlock()),current))throw new IllegalStateException("Откройте карту, находясь на территории своего города");
+            if(mayor)requireMapTerritory(player,current);
             for(var p:repository.state().plans().values())if(p.town().equals(current.getUUID())&&p.open())throw new IllegalStateException("У города уже есть открытый план: "+p.id());
             var q=quote(player,current,cells,allowed);long now=System.currentTimeMillis();
             var plan=new ExpansionPlan(UUID.randomUUID(),current.getUUID(),player.getUniqueId(),q.mayor(),1,now,now,q.cells(),q.amount(),q.economy(),q.townSize(),ExpansionPlan.Status.DRAFT,null,List.of(),"Смета готова. Деньги не списаны; требуется согласование мэра или уполномоченного заместителя");
@@ -125,34 +144,60 @@ public final class ClaimService {
             return save(player,next);
         });
     }}
-    public CompletionStage<ExpansionPlan> approve(Player player,UUID id,int revision)throws Exception{try(var guard=SuiteState.guard()){
+    public CompletionStage<ExpansionPlan> approve(Player player,UUID id,int revision)throws Exception{
+        return approve(player,id,revision,false);
+    }
+    public CompletionStage<ExpansionPlan> approveFromMap(Player player,UUID id,int revision)throws Exception{
+        return approve(player,id,revision,true);
+    }
+    private CompletionStage<ExpansionPlan> approve(Player player,UUID id,int revision,boolean fromMap)throws Exception{try(var guard=SuiteState.guard()){
         writable();var p=own(player,id);p.requireRevision(revision);
         return withBiomes(player,p.cells(),allowed->{
-            writable();var fresh=own(player,id);fresh.requireRevision(revision);recheck(player,fresh,allowed);
+            writable();var fresh=own(player,id);fresh.requireRevision(revision);recheck(player,fresh,allowed,fromMap);
             return save(player,fresh.approve(player.getUniqueId(),revision,System.currentTimeMillis(),true));
         });
     }}
     public CompletionStage<ExpansionPlan> cancel(Player player,UUID id,int revision){try(var guard=SuiteState.guard()){
         writable();var p=own(player,id);p.requireRevision(revision);Town town=permitted(player,false,p.cells().size());if(!p.author().equals(player.getUniqueId())&&!town.getMayor().getUUID().equals(player.getUniqueId()))throw new IllegalStateException("Отменить план может его автор или мэр");return save(player,p.cancel(System.currentTimeMillis()));
     }}
-    public CompletionStage<ExpansionPlan> execute(Player player,UUID id,int revision)throws Exception{try(var guard=SuiteState.guard()){
+    public CompletionStage<ExpansionPlan> execute(Player player,UUID id,int revision)throws Exception{
+        return execute(player,id,revision,false);
+    }
+    public CompletionStage<ExpansionPlan> executeFromMap(Player player,UUID id,int revision)throws Exception{
+        return execute(player,id,revision,true);
+    }
+    private CompletionStage<ExpansionPlan> execute(Player player,UUID id,int revision,boolean fromMap)throws Exception{try(var guard=SuiteState.guard()){
         writable();var p=own(player,id);p.requireRevision(revision);
         return withBiomes(player,p.cells(),allowed->{
-            writable();var fresh=own(player,id);fresh.requireRevision(revision);recheck(player,fresh,allowed);
+            writable();var fresh=own(player,id);fresh.requireRevision(revision);recheck(player,fresh,allowed,fromMap);
             var intent=fresh.intent(player.getUniqueId(),revision,System.currentTimeMillis(),true);active.put(id,player.getUniqueId());
             var committed=save(player,intent);committed.whenComplete((value,error)->{try(var locked=SuiteState.guard()){
                 if(error!=null){active.remove(id);return;}if(closing)return;
-                SuiteScheduler.entityLater(plugin,player,()->launch(player,intent),()->observe(intent,null,"Уполномоченный игрок вышел до запуска. Требуется сверка; повтор запрещён"),1);
+                SuiteScheduler.entityLater(plugin,player,()->launch(player,intent,fromMap),()->observe(intent,null,"Уполномоченный игрок вышел до запуска. Требуется сверка; повтор запрещён"),1);
             }});return committed;
         });
     }}
-    private void launch(Player player,ExpansionPlan intent){
+    private void launch(Player player,ExpansionPlan intent,boolean fromMap){
         if(closing||!active.containsKey(intent.id()))return;
         withBiomes(player,intent.cells(),allowed->{
             if(!player.isOnline())throw new IllegalStateException("Уполномоченный игрок вышел до запуска");
             if(!plugin.getConfig().getBoolean("claim.enabled",true))throw new IllegalStateException("Модуль присоединения отключён до запуска");
-            recheck(player,intent,allowed);Town town=towny.town(player);
-            var accepted=adapter.validateAndCharge(player,town,intent.cells().stream().map(CellKey::worldCoord).toList(),allowed,()->{try{recheck(player,intent,allowed);}catch(com.palmergames.bukkit.towny.exceptions.TownyException error){throw error;}catch(Exception error){throw new IllegalStateException(error.getMessage(),error);}});
+            Town town;
+            List<WorldCoord> accepted;
+            try {
+                town=recheck(player,intent,allowed,fromMap);
+                accepted=adapter.validateAndCharge(player,town,intent.cells().stream().map(CellKey::worldCoord).toList(),allowed,()->{
+                    try { recheck(player,intent,allowed,fromMap); }
+                    catch (OutsideTownException | com.palmergames.bukkit.towny.exceptions.TownyException error) { throw error; }
+                    catch (Exception error) { throw new IllegalStateException(error.getMessage(),error); }
+                });
+            } catch (OutsideTownException denial) {
+                var approved=intent.stopBeforePayment(denial.getMessage(),System.currentTimeMillis());
+                return save(player,approved).thenAccept(saved->{
+                    try(var guard=SuiteState.guard()){active.remove(intent.id());}
+                    reply(player,()->tell(player,denial.getMessage()+". Вернитесь в город и подтвердите захват ещё раз."));
+                });
+            }
             if(accepted.size()!=intent.cells().size()||!new HashSet<>(accepted.stream().map(CellKey::from).toList()).equals(new HashSet<>(intent.cells())))throw new IllegalStateException("Состав участков изменился при проверке Towny");
             adapter.claimObserved(player,town,accepted,(ignored,error)->observe(intent,player,error==null?"Towny закончил обработку. Владение проверено; списание средств этим подтверждением не доказано":"Towny завершился с ошибкой. Проверьте участки и банковский журнал"));
             return CompletableFuture.completedFuture(null);
