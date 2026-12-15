@@ -81,20 +81,44 @@ jobs:
             "$work_dir/SHA256SUMS.txt"
           )
 
-          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$work_dir/release.json" 2>/dev/null; then
-            python -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["draft"], "Refusing to overwrite a published release"; assert r["target_commitish"]==sys.argv[2], "Draft belongs to a different commit"' "$work_dir/release.json" "$GITHUB_SHA"
-          else
-            gh release create "$tag" --draft \
-              --target "$GITHUB_SHA" \
-              --title "NeverLand Towny Suite ${tag#v}" \
-              --notes-file RELEASE_NOTES_RU.md
-          fi
+          releases="repos/$GITHUB_REPOSITORY/releases"
+          release_json="$work_dir/release.json"
+          find_release() {
+            gh api --paginate --slurp "$releases?per_page=100" |
+              jq --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] |
+                if length > 1 then error("Multiple releases for this tag") else .[0] end'
+          }
 
-          gh release upload "$tag" "${assets[@]}" --clobber
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$work_dir/release.json"
-          python scripts/verify_published_assets.py "$work_dir/release.json" "${assets[@]}"
-          release_id="$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$work_dir/release.json")"
-          gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" -F draft=false -f make_latest=true >/dev/null
+          find_release > "$release_json"
+          if jq -e '. == null' "$release_json" >/dev/null; then
+            gh api --method POST "$releases" -f tag_name="$tag" -f target_commitish="$GITHUB_SHA" \
+              -f name="NeverLand Towny Suite ${tag#v}" -F body=@RELEASE_NOTES_RU.md -F draft=true > "$release_json"
+          fi
+          jq -e --arg commit "$GITHUB_SHA" '.draft and .target_commitish == $commit' "$release_json" >/dev/null
+          release_id="$(jq -er '.id' "$release_json")"
+          upload_url="$(jq -er '.upload_url | split("{")[0]' "$release_json")"
+
+          for asset in "${assets[@]}"; do
+            filename="$(basename "$asset")"
+            digest="sha256:$(sha256sum "$asset" | cut -d ' ' -f 1)"
+            previous="$(jq -c --arg name "$filename" '[.assets[] | select(.name == $name)][0]' "$release_json")"
+            if jq -e --arg digest "$digest" '.state == "uploaded" and .digest == $digest' <<< "$previous" >/dev/null; then
+              continue
+            fi
+            if jq -e '. != null' <<< "$previous" >/dev/null; then
+              asset_id="$(jq -er '.id' <<< "$previous")"
+              gh api --method DELETE "$releases/assets/$asset_id"
+            fi
+            encoded_name="$(jq -n -r --arg name "$filename" '$name | @uri')"
+            curl --fail-with-body --silent --show-error --max-time 180 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+              --data-binary "@$asset" "$upload_url?name=$encoded_name" > "$work_dir/last-upload.json"
+          done
+
+          find_release > "$release_json"
+          jq -e --argjson id "$release_id" '.id == $id' "$release_json" >/dev/null
+          python scripts/verify_published_assets.py "$release_json" "${assets[@]}"
+          gh api --method PATCH "$releases/$release_id" -F draft=false -f make_latest=true >/dev/null
       - uses: actions/upload-artifact@v4
         if: always()
         with:
